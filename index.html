@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1d0e18">
+<title>Halka</title>
+<style>
+  :root { --bg:#1d0e18; --line:#3d2433; --fill:#2d1825; --text:#fbeaf1; --muted:#bd96a9; --accent:#ff4885; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  [hidden] { display:none !important; }
+  body { margin:0 auto; max-width:440px; padding:16px 18px 32px; background:var(--bg); color:var(--text); font:16px/1.5 system-ui,sans-serif; }
+  button { font:inherit; color:inherit; cursor:pointer; }
+  :focus-visible { outline:2px solid var(--text); outline-offset:3px; }
+  .stage { position:relative; width:min(100%,300px); aspect-ratio:1; margin:0 auto; }
+  canvas { width:100%; height:100%; display:block; }
+  #main { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); width:40%; aspect-ratio:1; border-radius:50%; border:2px solid var(--accent); background:var(--fill); font-size:20px; font-weight:600; }
+  #main[aria-pressed="true"] { background:var(--accent); color:#1d0e18; }
+  #status { text-align:center; color:var(--muted); min-height:48px; margin:4px 0 8px; }
+  h2 { font-size:17px; margin:18px 0 10px; }
+  .options { display:flex; flex-wrap:wrap; gap:8px; }
+  .options button, #micButton { background:var(--fill); border:1px solid var(--line); border-radius:999px; padding:10px 16px; }
+  .options button[aria-pressed="true"] { border-color:var(--accent); box-shadow:inset 0 0 0 1px var(--accent); }
+  #micButton { width:100%; margin-top:14px; border-color:var(--accent); }
+  #palettes button { display:flex; align-items:center; gap:8px; }
+  #palettes i { width:30px; height:12px; border-radius:6px; }
+  #swatches { display:flex; justify-content:space-between; margin-top:14px; }
+  #swatches input { width:52px; height:52px; padding:0; border:0; border-radius:50%; background:none; }
+  #swatches input::-webkit-color-swatch-wrapper { padding:0; }
+  #swatches input::-webkit-color-swatch { border:2px solid var(--line); border-radius:50%; }
+  label { display:block; margin-top:16px; }
+  label output { float:right; color:var(--muted); }
+  input[type=range] { width:100%; height:32px; accent-color:var(--accent); }
+</style>
+</head>
+<body>
+<div class="stage">
+  <canvas id="ring" width="600" height="600" role="img" aria-label="Halka önizlemesi"></canvas>
+  <button id="main">Bağlan</button>
+</div>
+<p id="status" aria-live="polite">Karta Bluetooth ile bağlanmak için Bağlan'a dokun.</p>
+<h2>Efekt</h2>
+<div class="options" id="modes"></div>
+<h2>Müzik</h2>
+<div class="options" id="music"></div>
+<button id="micButton" hidden>Mikrofonu aç</button>
+<label id="sensRow" hidden>Hassasiyet <output id="sensOut"></output><input id="sens" type="range" min="50" max="300" step="10"></label>
+<label id="bottomRow" hidden>Alt nokta <output id="bottomOut"></output><input id="bottom" type="range" min="0" max="23"></label>
+<h2>Renkler</h2>
+<div class="options" id="palettes"></div>
+<div id="swatches"></div>
+<label>Parlaklık <output id="briOut"></output><input id="bri" type="range" min="20" max="100"></label>
+<label id="speedRow">Hız <output id="speedOut"></output><input id="speed" type="range" min="0" max="100"></label>
+
+<script>
+const SERVICE = '7b1e0001-5c4a-4f0e-9a51-2f6d1c9e8a10';
+const COMMAND = '7b1e0002-5c4a-4f0e-9a51-2f6d1c9e8a10';
+const STATE   = '7b1e0003-5c4a-4f0e-9a51-2f6d1c9e8a10';
+const $ = id => document.getElementById(id);
+const MODES = ['Akış', 'Nefes', 'Kayan ışık', 'Sabit', 'Nabız', 'Seviye'];
+const PALETTES = {
+  'Pembe':      ['#ff4885','#db3d72','#b3325d','#8a2748','#611b32'],
+  'Okyanus':    ['#7df9ff','#2ec4f1','#1b7fdb','#2346b5','#141f6b'],
+  'Gün batımı': ['#ffd166','#ff9f45','#ff6b4a','#e0436b','#7b2d8e'],
+  'Orman':      ['#c6f68d','#6edb6a','#2fb36b','#14826a','#0b4f55'],
+  'Gökkuşağı':  ['#ff0000','#ffb000','#00e060','#0090ff','#8b3dff']
+};
+const state = { on:true, mode:0, bri:75, speed:30, bottom:0, colors:PALETTES['Pembe'].slice() };
+let sens = 100;
+try { sens = Number(localStorage.getItem('halkaSens')) || 100; } catch (e) {}
+
+// ---------- Bluetooth ----------
+let device = null, command = null, stateChar = null, connecting = false;
+let dirty = false, level = null, wantRead = false, busy = false, pcActive = false;
+const toHex = n => n.toString(16).padStart(2, '0');
+
+function say(text) { $('status').textContent = text; }
+function sayConnected() {
+  say(pcActive ? 'Şu an bilgisayar paneli yönetiyor. Ayarların o kapanınca uygulanır.' : 'Karta bağlı');
+}
+
+function readState(view) {
+  pcActive = Boolean(view.getUint8(0) & 2);
+  state.on = Boolean(view.getUint8(0) & 1);
+  state.mode = view.getUint8(1);
+  state.bri = view.getUint8(2);
+  state.speed = view.getUint8(3);
+  state.bottom = view.getUint8(4);
+  state.colors = [0,1,2,3,4].map(i => '#' + [0,1,2].map(c => toHex(view.getUint8(5 + i * 3 + c))).join(''));
+}
+function settingsPacket() {
+  const bytes = [1, (state.on ? 128 : 0) | state.mode, state.bri, state.speed, state.bottom];
+  state.colors.forEach(hex => bytes.push(...rgb(hex)));
+  return new Uint8Array(bytes);
+}
+
+async function connect() {
+  if (connecting) return;
+  if (!navigator.bluetooth) {
+    say('Bu tarayıcıda Bluetooth yok. iPhone\'da Bluefy, Android\'de Chrome ile aç.');
+    return;
+  }
+  connecting = true;
+  try {
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({ filters:[{ services:[SERVICE] }] });
+      device.addEventListener('gattserverdisconnected', lost);
+    }
+    say('Bağlanılıyor…');
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    const characteristic = await service.getCharacteristic(COMMAND);
+    stateChar = await service.getCharacteristic(STATE);
+    readState(await stateChar.readValue());
+    command = characteristic;
+    dirty = false;
+    show(); sayConnected();
+  } catch (e) {
+    device = null; command = null;
+    say('Bağlanamadı. Kartın açık ve yakında olduğunu kontrol edip tekrar dene.');
+  }
+  connecting = false;
+  show();
+}
+function lost() {
+  command = null; busy = false;
+  stopMic(); show();
+  say('Bağlantı koptu. Tekrar bağlanmak için Bağlan\'a dokun.');
+}
+
+// Bluetooth aynı anda tek işlem kabul eder: her şey sırayla gönderilir
+async function pump() {
+  if (busy || !command) return;
+  busy = true;
+  try {
+    while (command && (dirty || level !== null || wantRead)) {
+      if (dirty) {
+        dirty = false;
+        const send = command.writeValueWithResponse || command.writeValue;
+        await send.call(command, settingsPacket());
+      } else if (level !== null) {
+        const bytes = new Uint8Array([2, level]); level = null;
+        const send = command.writeValueWithoutResponse || command.writeValue;
+        await send.call(command, bytes);
+      } else {
+        wantRead = false;
+        const view = await stateChar.readValue();
+        const now = Boolean(view.getUint8(0) & 2);
+        if (now !== pcActive) { pcActive = now; sayConnected(); }
+      }
+    }
+  } catch (e) {
+    if (command) { dirty = true; setTimeout(pump, 500); }
+  }
+  busy = false;
+}
+setInterval(() => { if (command) { wantRead = true; pump(); } }, 3000);
+
+// ---------- Mikrofon ----------
+let mic = null, micStarting = false, wakeLock = null, heard = 0;
+const isMusic = () => state.mode >= 4;
+
+async function startMic() {
+  if (mic || micStarting) return;
+  micStarting = true;
+  let context = null;
+  try {
+    context = new (window.AudioContext || window.webkitAudioContext)();   // dokunma anında açılmalı
+    const stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:false, noiseSuppression:false, autoGainControl:false } });
+    await context.resume();
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 1024;
+    context.createMediaStreamSource(stream).connect(analyser);
+    const data = new Uint8Array(analyser.fftSize);
+    let peak = 0.05;
+    const timer = setInterval(() => {
+      analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (const v of data) sum += ((v - 128) / 128) ** 2;
+      const rms = Math.sqrt(sum / data.length);
+      const gate = 0.012;                               // oda gürültüsü eşiği
+      peak = Math.max(rms, peak * 0.995, 0.05);         // ses yüksekliğine kendini ayarlar
+      const value = Math.max(0, (rms - gate) / (peak - gate)) ** 1.5 * sens / 100;
+      heard = Math.min(1, value);
+      if (command) { level = Math.round(heard * 255); pump(); }
+    }, 50);
+    mic = { stream, context, timer };
+    try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+    if (command) sayConnected();
+    if (!isMusic()) stopMic();
+  } catch (e) {
+    if (context) context.close();
+    say('Mikrofon açılamadı. Tarayıcıya mikrofon izni verip tekrar dene.');
+  }
+  micStarting = false;
+  show();
+}
+function stopMic() {
+  if (!mic) return;
+  clearInterval(mic.timer);
+  mic.stream.getTracks().forEach(t => t.stop());
+  mic.context.close();
+  mic = null; heard = 0; level = null;
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !mic) return;
+  mic.context.resume();
+  if (navigator.wakeLock) navigator.wakeLock.request('screen').then(l => wakeLock = l).catch(() => {});
+});
+
+// ---------- Arayüz ----------
+function pill(parent, label, onclick) {
+  const b = document.createElement('button');
+  b.append(label);
+  b.onclick = onclick;
+  parent.append(b);
+  return b;
+}
+MODES.forEach((name, i) => {
+  const b = pill($(i < 4 ? 'modes' : 'music'), name, () => {
+    change({ mode:i });
+    if (i >= 4) startMic(); else stopMic();
+    show();
+  });
+  b.dataset.mode = i;
+});
+Object.entries(PALETTES).forEach(([name, colors]) => {
+  const b = pill($('palettes'), name, () => change({ colors:colors.slice() }));
+  const chip = document.createElement('i');
+  chip.style.background = 'linear-gradient(90deg,' + colors.join(',') + ')';
+  b.prepend(chip);
+});
+for (let i = 0; i < 5; i++) {
+  const input = document.createElement('input');
+  input.type = 'color';
+  input.setAttribute('aria-label', (i + 1) + '. renk');
+  input.oninput = () => { const colors = state.colors.slice(); colors[i] = input.value; change({ colors }); };
+  $('swatches').append(input);
+}
+$('main').onclick = () => command ? change({ on:!state.on }) : connect();
+$('micButton').onclick = startMic;
+['bri', 'speed', 'bottom'].forEach(id => $(id).oninput = () => change({ [id]:Number($(id).value) }));
+$('sens').oninput = () => {
+  sens = Number($('sens').value);
+  try { localStorage.setItem('halkaSens', sens); } catch (e) {}
+  show();
+};
+
+function change(part) {
+  Object.assign(state, part);
+  show();
+  if (command) { dirty = true; pump(); }
+}
+function show() {
+  $('main').textContent = !command ? 'Bağlan' : state.on ? 'Kapat' : 'Aç';
+  $('main').setAttribute('aria-pressed', Boolean(command && state.on));
+  document.querySelectorAll('[data-mode]').forEach(b => b.setAttribute('aria-pressed', state.mode === Number(b.dataset.mode)));
+  Object.values(PALETTES).forEach((c, i) => $('palettes').children[i].setAttribute('aria-pressed', c.join() === state.colors.join()));
+  [...$('swatches').children].forEach((input, i) => { if (input.value !== state.colors[i]) input.value = state.colors[i]; });
+  $('micButton').hidden = !(isMusic() && !mic);
+  $('sensRow').hidden = !isMusic();
+  $('bottomRow').hidden = state.mode !== 5;
+  $('speedRow').hidden = isMusic();
+  $('sens').value = sens;           $('sensOut').textContent = sens + '%';
+  $('bri').value = state.bri;       $('briOut').textContent = state.bri + '%';
+  $('speed').value = state.speed;   $('speedOut').textContent = state.speed + '%';
+  $('bottom').value = state.bottom; $('bottomOut').textContent = state.bottom + 1;
+  document.documentElement.style.setProperty('--accent', state.colors[0]);
+}
+
+// ---------- Önizleme: karttaki efektin aynısı ----------
+const g = $('ring').getContext('2d');
+function rgb(hex) { return [1,3,5].map(i => parseInt(hex.slice(i, i + 2), 16)); }
+const wrap = v => v - Math.floor(v);
+let turn = 0, breath = 0, comet = 0, loud = 0, before = null;
+function colorAt(t) {
+  const p = wrap(t) * 8, i = Math.floor(p) % 8, f = p - Math.floor(p);
+  const at = k => rgb(state.colors[k % 8 < 5 ? k % 8 : 8 - k % 8]);
+  const a = at(i), b = at(i + 1);
+  return a.map((v, c) => v + (b[c] - v) * f);
+}
+function paint(now) {
+  const dt = before === null ? 0 : Math.min(0.1, (now - before) / 1000);
+  before = now;
+  const speed = state.speed / 100;
+  turn = wrap(turn + dt * speed * 0.3);
+  breath = wrap(breath + dt * (0.08 + speed * 0.4));
+  comet = wrap(comet + dt * (0.1 + speed * 1.2));
+  const wave = 0.5 - 0.5 * Math.cos(Math.PI * 2 * breath);
+  loud += (heard - loud) * (heard > loud ? 0.5 : 0.1);
+  const mode = isMusic() && !mic ? 0 : state.mode;
+  g.clearRect(0, 0, 600, 600);
+  for (let i = 0; i < 24; i++) {
+    let t = i / 24 + turn, amount = 1;
+    if (mode === 0) amount = 0.85 + 0.15 * wave;
+    if (mode === 1) { t = turn; amount = 0.3 + 0.7 * wave; }
+    if (mode === 2) amount = Math.max(0, 1 - wrap(comet - i / 24) * 24 / 12);
+    if (mode === 3) t = i / 24;
+    if (mode === 4) amount = 0.12 + 0.88 * loud;
+    if (mode === 5) {
+      const height = Math.min(i, 24 - i);
+      amount = 0.06 + 0.94 * Math.min(1, Math.max(0, loud * 13 - height));
+      t = height / 24;
+    }
+    if (!state.on) amount = 0;
+    const angle = Math.PI / 2 + i / 24 * Math.PI * 2;
+    const x = 300 + Math.cos(angle) * 250, y = 300 + Math.sin(angle) * 250;
+    g.beginPath(); g.arc(x, y, 24, 0, Math.PI * 2);
+    g.globalAlpha = 1; g.fillStyle = '#2d1825'; g.fill();
+    g.globalAlpha = amount * (0.3 + 0.7 * state.bri / 100);
+    g.fillStyle = 'rgb(' + colorAt(t).map(Math.round).join(',') + ')'; g.fill();
+    g.globalAlpha = 1;
+  }
+  requestAnimationFrame(paint);
+}
+show(); requestAnimationFrame(paint);
+</script>
+</body>
+</html>
